@@ -221,6 +221,38 @@ ollama create qwen35 -f /models/modelfiles/Qwen35.Modelfile
 
 Now your .gguf model will appear as the `qwen35` in the list in connected OpenWebUI or other interface
 
+### Qwen4 (`qwen4exp`) imports: tools need `RENDERER`/`PARSER`, not a `TEMPLATE`
+
+Qwen4 is the one family in this image where a hand-written `TEMPLATE` does the wrong thing. Ollama 0.40.21 ships a Go-side Qwen4 encoder/parser, and the published model carries it explicitly (visible in `ollama show qwen4:35b-a3b`):
+
+```
+RENDERER qwen4
+PARSER qwen4
+```
+
+That pair writes the encoder's mandatory leading system turn (`Reasoning effort is set to high.`), the `<tools>` registry and the `<tool_call><function=...><parameter=...>` markup, and parses the call back into `message.tool_calls`. Without it a hand-imported GGUF falls back to a Go `TEMPLATE` that knows nothing about tools; force that path (`OLLAMA_GO_TEMPLATE=1`) and tools requests fail with `does not support tools`.
+
+```dockerfile
+FROM /models/Qwen4-35B-A3B-UD-Q3_K_XL-0000*.gguf
+# second FROM /models/mmproj-F16.gguf if the repo ships a projector (vision)
+
+RENDERER qwen4
+PARSER qwen4
+
+PARAMETER temperature 1.0
+PARAMETER top_k 20
+PARAMETER top_p 0.95
+PARAMETER min_p 0
+PARAMETER presence_penalty 0
+PARAMETER repeat_penalty 1
+PARAMETER draft_num_predict 4   # MTP head (nextn tensors) -> --spec-type draft-mtp
+PARAMETER num_ctx 32768
+```
+
+Verify with `curl -s localhost:11434/api/show -d '{"model":"<name>"}' | jq .capabilities` (must list `tools`) and `docker logs <container> 2>&1 | grep "template selection"` (must say `selected=renderer_parser renderer=qwen4 parser=qwen4`).
+
+Measured on one MI50, `qwen4:35b-a3b` Q4_K_M, ctx 8192, KV `q8_0`, warm, v0.40.21 (issue #8): tool calls work on the renderer/parser path at **46.8-49.0 tok/s** (MTP on), and on the GGUF-chat_template fallback without MTP at 45.1 tok/s. `num_ctx 262144` does not fit next to a 35B-A3B in 32 GB, so Ollama splits to CPU; start at 32768. Keeping MoE experts in RAM is not free either — `LLAMA_ARG_N_CPU_MOE=41` (honoured, passed through to llama-server) drops decode to 21.2 tok/s and prefill from 278 to 34 tok/s. Any tag below v0.40.21 cannot load Qwen4 at all: `unknown pre-tokenizer type: 'qwen4'`.
+
 ### Critical Environment Variables:
 
 - **`HSA_OVERRIDE_GFX_VERSION=9.0.6`**: Mandatory for MI50 (gfx906) to be recognized by the ROCm stack.
